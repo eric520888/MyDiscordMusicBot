@@ -6,6 +6,7 @@ from discord.ui import Select, View
 CATEGORY_NAMES = {
     "Werewolf": "狼人殺",
     "Music": "音樂",
+    "Rust": "Rust",
     "AIChat": "AI 對話",
     "General": "一般功能",
 }
@@ -24,6 +25,7 @@ class HelpSelect(Select):
             discord.SelectOption(label="主頁", description="回到指令主選單", emoji="🏠", value="home"),
             discord.SelectOption(label="狼人殺", description="狼人殺遊戲相關指令", emoji="🐺", value="Werewolf"),
             discord.SelectOption(label="音樂", description="音樂播放相關指令", emoji="🎵", value="Music"),
+            discord.SelectOption(label="Rust", description="伺服器、Wipe、Rust+ 與 WebRCON", emoji="🛠️", value="Rust"),
             discord.SelectOption(label="AI 對話", description="Gemini AI 聊天", emoji="🧠", value="AIChat"),
             discord.SelectOption(label="一般功能", description="其他工具與設定", emoji="⚙️", value="General"),
         ]
@@ -37,11 +39,31 @@ class HelpSelect(Select):
             cog = self.bot.get_cog(value)
             if cog:
                 category_name = CATEGORY_NAMES.get(value, value)
+                is_rust = value == "Rust"
                 embed = discord.Embed(
                     title=f"{self.options[self._get_index(value)].emoji} {category_name}指令",
-                    description=f"以下指令可使用 `!指令` 或 `/指令` 執行。",
+                    description="輸入 `/rust` 後選擇斜線子指令。" if is_rust else "以下指令可使用 `!指令` 或 `/指令` 執行。",
                     color=discord.Color.blue()
                 )
+
+                if is_rust:
+                    embed.add_field(name="公開伺服器", value=(
+                        "`/rust search` 搜尋 · `/rust status` 人數、地圖、Wipe\n"
+                        "`/rust watch` 訂閱 · `/rust unwatch` 取消 · `/rust watches` 查看訂閱"
+                    ), inline=False)
+                    embed.add_field(name="Rust+（需遊戲配對）", value=(
+                        "`/rust plus profiles` 列出可用配對。多組配對時用 `profile` 選帳號。\n"
+                        "`/rust plus status` 狀態 · `team` 隊友 · `map` 地圖\n"
+                        "`/rust plus events` 地圖事件 · `vendors` 販賣機\n"
+                        "`/rust plus chat` 讀取聊天 · `send` 寫入隊伍或部族聊天\n"
+                        "`/rust plus device` 查裝置或 TC · `switch` 切換智慧開關\n"
+                        "設定私人頻道後可轉送隊伍訊息和智慧警報。"
+                    ), inline=False)
+                    embed.add_field(name="WebRCON（限自架服管理員）", value=(
+                        "`/rust rcon info` 伺服器效能 · `/rust rcon players` 玩家名單"
+                    ), inline=False)
+                    await interaction.response.edit_message(embed=embed, view=self.view)
+                    return
 
                 if value == "Music":
                     embed.add_field(
