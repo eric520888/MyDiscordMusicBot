@@ -116,6 +116,29 @@ YTDLP_DENO_V8_FLAGS=
 YTDLP_NODE_OPTIONS=
 ```
 
+### Railway Free：部署與驗證
+
+在機器人服務的根目錄使用本專案的 `Dockerfile`（不要把根目錄設成 `cogs/`），保留現有 Variables；
+不需新增服務，也不用更換 Cookie。部署來源要包含全部 Cogs、`sounds/`、`tools/check_startup.py`；
+若用 GitHub 自動部署，本機未提交的功能不會包含在內。若有 Rust Wipe 訂閱，
+請使用已掛載的持久磁碟路徑作為 `RUST_STATE_DB`，避免換版時遺失訂閱。
+
+映像在建置階段編譯 YouTube 驗證元件，執行階段仍含 Node、Deno、FFmpeg、Opus 及音效檔。
+AI 指令及 @ 提及共用 Gemini REST 連線；點歌時才載入 yt-dlp，不同公會的歌曲解析會排隊，
+但已開始的播放、跳轉、語音控制不必等其他公會的搜尋完成（需重新解析的操作除外）。
+
+部署前可在專案根目錄執行：
+
+```sh
+docker build -t discordbot-free .
+docker run --rm --cpus=1 --memory=500m --memory-swap=500m discordbot-free python tools/check_startup.py
+```
+
+離線檢查會列出載入的 Cogs、前綴與斜線指令以及當時的程序記憶體，不需要 Token，也不會登入 Discord。
+部署後在 Railway 的 Metrics 觀察閒置與點歌時的記憶體、CPU，在 Usage 觀察整月花費。
+[Railway Free](https://docs.railway.com/pricing/free-plan) 有每月用量額度；
+Discord 長連線通常會使服務保持喚醒，因此能成功部署不等於一定能免費在線一整個月。
+
 ### 4. 執行機器人
 ```bash
 python main.py

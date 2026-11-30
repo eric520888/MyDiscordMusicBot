@@ -15,17 +15,18 @@ import tempfile
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from enum import Enum, auto
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 import discord
-import yt_dlp
 from discord.ext import commands
-from yt_dlp.networking import Request
-from yt_dlp.networking.exceptions import HTTPError, RequestError
+
+if TYPE_CHECKING:
+    import yt_dlp
 
 
 log = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ log = logging.getLogger(__name__)
 IDLE_TIMEOUT_SECONDS = 180
 VOICE_CONNECT_TIMEOUT_SECONDS = 30.0
 PANEL_REFRESH_SECONDS = 10.0
+FFMPEG_AUDIO_OPTIONS = "-vn -threads 1 -filter_threads 1"
 METADATA_RETRY_BUDGET_SECONDS = 45.0
 LOW_RESOURCE_YOUTUBE_ARGS = (
     "--no-js-runtimes",
@@ -414,6 +416,10 @@ def _validate_audio_stream(ydl: yt_dlp.YoutubeDL, info: dict[str, Any]) -> None:
     this request inside the extraction's cookie, proxy and PO-token session so
     a 403 can try authenticated profiles instead of becoming silent playback.
     """
+    import yt_dlp
+    from yt_dlp.networking import Request
+    from yt_dlp.networking.exceptions import HTTPError, RequestError
+
     stream_url, headers, _ = _stream_transport_from_info(info)
     if stream_url is None:
         return
@@ -608,6 +614,8 @@ def _auto_cookie_browser_specs() -> list[str]:
 
 
 def _parse_browser_cookie_spec(spec: str) -> tuple[str, str | None, str | None, str | None]:
+    import yt_dlp
+
     try:
         parsed = yt_dlp.parse_options(
             ["--ignore-config", "--cookies-from-browser", spec]
@@ -871,6 +879,9 @@ class _RangeAudioReader:
     CHUNK_SIZE = 1 << 20
 
     def __init__(self, url: str, headers: tuple[tuple[str, str], ...]):
+        import yt_dlp
+        from yt_dlp.networking.exceptions import RequestError
+
         self.error_summary = ""
         safe_url, safe_headers, _ = _stream_transport_from_info(
             {"url": url, "http_headers": dict(headers)}
@@ -893,7 +904,7 @@ class _RangeAudioReader:
             "source_address": "0.0.0.0",
             "socket_timeout": 20,
             "logger": _YTDLLogger(suppress_errors=True),
-        })
+        }, auto_init=False)  # HTTP transport only; no duplicate extractor registry per song.
         try:
             self._open_range()
         except (RequestError, OSError, ValueError) as error:
@@ -902,12 +913,16 @@ class _RangeAudioReader:
 
     @staticmethod
     def _safe_error(error: Exception) -> str:
+        from yt_dlp.networking.exceptions import HTTPError
+
         if isinstance(error, HTTPError):
             error.close()
             return f"Audio download failed: HTTP Error {error.status}"
         return f"Audio network transport error ({type(error).__name__})"
 
     def _open_range(self) -> None:
+        from yt_dlp.networking import Request
+
         end = self._position + self.CHUNK_SIZE - 1
         if self._total is not None:
             end = min(end, self._total - 1)
@@ -946,6 +961,8 @@ class _RangeAudioReader:
             response.close()
 
     def read(self, size: int) -> bytes:
+        from yt_dlp.networking.exceptions import RequestError
+
         if size == 0 or self._eof or self.error_summary:
             return b""
         size = min(size, self.CHUNK_SIZE) if size > 0 else self.CHUNK_SIZE
@@ -1049,7 +1066,7 @@ class YTDLPipeAudio(discord.AudioSource):
                 self._http_reader = _RangeAudioReader(
                     direct_stream, track.stream_headers
                 )
-                options = "-vn"
+                options = FFMPEG_AUDIO_OPTIONS
                 if track.start_at > 0:
                     # Seek after input: a pipe cannot seek its HTTP socket.
                     options += f" -ss {track.start_at:.3f}"
@@ -1081,7 +1098,7 @@ class YTDLPipeAudio(discord.AudioSource):
                     bitrate=128,
                     stderr=self._ffmpeg_stderr,
                     before_options=before_options,
-                    options="-vn",
+                    options=FFMPEG_AUDIO_OPTIONS,
                 )
             else:
                 command = [
@@ -1140,7 +1157,7 @@ class YTDLPipeAudio(discord.AudioSource):
                     codec=None,
                     bitrate=128,
                     stderr=self._ffmpeg_stderr,
-                    options="-vn",
+                    options=FFMPEG_AUDIO_OPTIONS,
                 )
         except Exception:
             if self._http_reader is not None:
@@ -1171,8 +1188,9 @@ class YTDLPipeAudio(discord.AudioSource):
     def _read_log(handle: Any) -> str:
         try:
             handle.flush()
-            handle.seek(0)
-            data = handle.read()
+            end = handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, end - 16000))  # At most 4000 four-byte UTF-8 characters.
+            data = handle.read(16000)
             if isinstance(data, bytes):
                 return data.decode("utf-8", errors="replace")[-4000:].strip()
             return str(data)[-4000:].strip()
@@ -1524,8 +1542,18 @@ class Music(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
         self.players: dict[int, GuildPlayer] = {}
+        # Lookup can launch a JS runtime. A single worker bounds overlapping
+        # metadata jobs even if a Discord command awaiting a running job is cancelled.
+        # Audio playback and voice controls use separate threads and keep running.
+        self._lookup_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yt-lookup")
+
+    async def _lookup(self, query: str, text_channel_id: int, requester_id: int, start_at: float) -> Track:
+        return await asyncio.get_running_loop().run_in_executor(
+            self._lookup_pool, self._extract_track_sync, query, text_channel_id, requester_id, start_at
+        )
 
     async def cog_unload(self) -> None:
+        self._lookup_pool.shutdown(wait=False, cancel_futures=True)
         tasks: list[asyncio.Task[Any]] = []
         disconnects = []
         for guild_id, player in self.players.items():
@@ -1628,6 +1656,8 @@ class Music(commands.Cog):
         requester_id: int,
         start_at: float = 0.0,
     ) -> Track:
+        import yt_dlp
+
         _configure_deno_memory_limit()
         if Music._is_url(query) and not Music._is_youtube_url(query):
             raise TrackLookupError(
@@ -2885,6 +2915,9 @@ class Music(commands.Cog):
         *,
         start_paused: bool = False,
     ) -> PlaybackControl:
+        # Metadata resolution has already imported the backend on its worker.
+        import yt_dlp
+
         if control.done():
             return control.result()
 
@@ -3178,8 +3211,7 @@ class Music(commands.Cog):
                     ):
                         direct_stream_refreshes += 1
                         try:
-                            refreshed = await asyncio.to_thread(
-                                self._extract_track_sync,
+                            refreshed = await self._lookup(
                                 attempt.webpage_url,
                                 attempt.text_channel_id,
                                 attempt.requester_id,
@@ -3672,8 +3704,7 @@ class Music(commands.Cog):
                         result_message = "⚠️ 這次點歌已被停止或遊戲音效取消。"
                         return
 
-                track = await asyncio.to_thread(
-                    self._extract_track_sync,
+                track = await self._lookup(
                     query,
                     ctx.channel.id,
                     ctx.author.id,
@@ -3839,13 +3870,6 @@ class Music(commands.Cog):
                     result_message = (
                         "❌ 找不到可播放的歌曲，請換一個關鍵字或網址。"
                     )
-        except yt_dlp.utils.DownloadError as error:
-            log.warning(
-                "Unexpected yt-dlp lookup failure for %r: %s",
-                query,
-                _sanitize_ytdlp_message(str(error)),
-            )
-            result_message = "❌ YouTube 無法解析這首歌曲，請換一個網址或稍後再試。"
         except Exception as error:
             log.exception("Play command failed in guild %s", ctx.guild.id)
             result_message = f"❌ 點歌失敗（{type(error).__name__}），請稍後再試。"

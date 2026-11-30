@@ -8,6 +8,7 @@ from .const import SOUND_FOLDER
 
 
 log = logging.getLogger(__name__)
+FFMPEG_OPTIONS = "-vn -threads 1 -filter_threads 1 -filter_complex_threads 1"
 
 
 class AudioManager:
@@ -83,7 +84,7 @@ class AudioManager:
                         source = discord.FFmpegOpusAudio(
                             voice_path,
                             before_options=before_options,
-                            options="-vn",
+                            options=FFMPEG_OPTIONS,
                             codec=None,
                             bitrate=128,
                         )
@@ -92,7 +93,7 @@ class AudioManager:
                     source = discord.FFmpegOpusAudio(
                         bgm_path,
                         before_options="-stream_loop -1",
-                        options="-vn",
+                        options=FFMPEG_OPTIONS,
                         codec=None,
                         bitrate=128,
                     )

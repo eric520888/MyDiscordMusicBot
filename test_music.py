@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import yt_dlp
+from yt_dlp.networking.exceptions import HTTPError
 from cogs import music
 
 from cogs.music import _auth_required_message, _stream_transport_from_info
@@ -107,7 +108,7 @@ class MusicLookupFallbackTests(unittest.TestCase):
                 params=options,
             )
 
-        with patch.object(music.yt_dlp, "YoutubeDL", side_effect=fake_ydl):
+        with patch.object(yt_dlp, "YoutubeDL", side_effect=fake_ydl):
             return music.Music._extract_track_sync(self.URL, 1, 2)
 
     @staticmethod
@@ -218,7 +219,7 @@ class AudioStreamValidationTests(unittest.TestCase):
             with self.subTest(status=status):
                 response = SimpleNamespace(status=status, reason="rejected", close=Mock())
                 ydl = Mock()
-                ydl.urlopen.side_effect = music.HTTPError(response)
+                ydl.urlopen.side_effect = HTTPError(response)
 
                 with self.assertRaises(yt_dlp.utils.DownloadError) as raised:
                     music._validate_audio_stream(ydl, self.INFO)
@@ -311,7 +312,7 @@ class RangeAudioReaderTests(unittest.TestCase):
         ydl = Mock()
         ydl.urlopen.side_effect = responses
         with (
-            patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl) as factory,
+            patch.object(yt_dlp, "YoutubeDL", return_value=ydl) as factory,
             patch.object(music._RangeAudioReader, "CHUNK_SIZE", 4),
         ):
             reader = music._RangeAudioReader(self.URL, (("Cookie", "private"),))
@@ -327,6 +328,7 @@ class RangeAudioReaderTests(unittest.TestCase):
         self.assertTrue(all("Cookie" not in r.headers for r in requests))
         self.assertTrue(all(r.headers["Accept-Encoding"] == "identity" for r in requests))
         self.assertEqual(factory.call_args.args[0]["source_address"], "0.0.0.0")
+        self.assertFalse(factory.call_args.kwargs["auto_init"])
         self.assertTrue(all(response.closed for response in responses))
         ydl.close.assert_called_once()
 
@@ -334,7 +336,7 @@ class RangeAudioReaderTests(unittest.TestCase):
         response = self.response(b"abc")
         ydl = Mock()
         ydl.urlopen.return_value = response
-        with patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl):
+        with patch.object(yt_dlp, "YoutubeDL", return_value=ydl):
             reader = music._RangeAudioReader(self.URL, ())
             try:
                 self.assertEqual(reader.read(10), b"abc")
@@ -348,7 +350,7 @@ class RangeAudioReaderTests(unittest.TestCase):
         response = self.response(b"abcd", "bytes 1-4/10")
         ydl = Mock()
         ydl.urlopen.return_value = response
-        with patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl):
+        with patch.object(yt_dlp, "YoutubeDL", return_value=ydl):
             with self.assertRaises(yt_dlp.utils.DownloadError) as raised:
                 music._RangeAudioReader(self.URL, ())
         self.assertNotIn("private-token", str(raised.exception))
@@ -359,9 +361,9 @@ class RangeAudioReaderTests(unittest.TestCase):
         response = self.response(b"abcd", "bytes 0-3/10")
         denied = SimpleNamespace(status=403, reason="rejected", close=Mock())
         ydl = Mock()
-        ydl.urlopen.side_effect = [response, music.HTTPError(denied)]
+        ydl.urlopen.side_effect = [response, HTTPError(denied)]
         with (
-            patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl),
+            patch.object(yt_dlp, "YoutubeDL", return_value=ydl),
             patch.object(music._RangeAudioReader, "CHUNK_SIZE", 4),
         ):
             reader = music._RangeAudioReader(self.URL, ())
@@ -379,7 +381,7 @@ class RangeAudioReaderTests(unittest.TestCase):
     def test_empty_range_does_not_loop_forever(self) -> None:
         ydl = Mock()
         ydl.urlopen.return_value = self.response(b"", "bytes 0-3/10")
-        with patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl):
+        with patch.object(yt_dlp, "YoutubeDL", return_value=ydl):
             reader = music._RangeAudioReader(self.URL, ())
             try:
                 self.assertEqual(reader.read(4), b"")
@@ -393,7 +395,7 @@ class RangeAudioReaderTests(unittest.TestCase):
         response = Mock(status=200, headers={})
         ydl = Mock()
         ydl.urlopen.return_value = response
-        with patch.object(music.yt_dlp, "YoutubeDL", return_value=ydl):
+        with patch.object(yt_dlp, "YoutubeDL", return_value=ydl):
             reader = music._RangeAudioReader(self.URL, ())
             def stop_during_read(size):
                 reader.close()

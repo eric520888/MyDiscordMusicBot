@@ -1,20 +1,18 @@
-# 使用一個標準的 Python 官方映像作為基礎
-FROM python:3.11-slim
+FROM python:3.11-slim AS base
+ENV DENO_NO_UPDATE_CHECK=1 DENO_NO_PROMPT=1 \
+    PYTHONUNBUFFERED=1 MALLOC_ARENA_MAX=2
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libopus0 ffmpeg ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
 
+FROM base AS provider-build
 ARG DENO_VERSION=2.9.4
 ARG BGUTIL_VERSION=2.0.2
 ARG NODE_VERSION=22.23.2
 ARG TARGETARCH
-ENV DENO_NO_UPDATE_CHECK=1 \
-    DENO_NO_PROMPT=1 \
-    PATH="/usr/local/bin:${PATH}"
 
-# 【第一步：安裝系統工具】
-# 直接在最終映像安裝 Deno，避免 Railway 多階段映像中找不到執行檔。
-RUN apt-get update && apt-get install -y \
-    libopus0 \
-    ffmpeg \
-    ca-certificates \
+# Fetch and verify both runtimes; build-only tools stay in this stage.
+RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     unzip \
     xz-utils \
@@ -76,10 +74,16 @@ RUN mkdir -p /opt/bgutil-ytdlp-pot-provider \
     && cd /opt/bgutil-ytdlp-pot-provider/server \
     && npm ci --no-audit --no-fund \
     && npx --no-install tsc \
+    && npm prune --omit=dev --no-audit --no-fund \
     && node build/generate_once.js --version \
     && rm -f /tmp/bgutil-ytdlp-pot-provider.tar.gz
 
-# 設定工作目錄
+FROM base AS runtime
+ARG BGUTIL_VERSION=2.0.2
+COPY --from=provider-build /usr/local/bin/deno /usr/local/bin/deno
+COPY --from=provider-build /usr/local/lib/nodejs/bin/node /usr/local/bin/node
+# Keep the Deno TypeScript sources as well as the compiled Node generator.
+COPY --from=provider-build /opt/bgutil-ytdlp-pot-provider/server /opt/bgutil-ytdlp-pot-provider/server
 WORKDIR /app
 
 # 複製「函式庫清單」
@@ -87,13 +91,21 @@ COPY requirements.txt .
 
 # 【第二步：依 requirements 安裝 Python 函式庫】
 # requirements 會一併安裝 Discord DAVE 與 yt-dlp 的 Deno/EJS 支援。
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt && pip check
 RUN python -c "import importlib, yt_dlp, yt_dlp_ejs; plugin = importlib.import_module('yt_dlp_plugins.extractor.getpot_bgutil_script'); assert plugin.BgUtilScriptNodePTP.PROVIDER_VERSION == '${BGUTIL_VERSION}'; print(yt_dlp.version.__version__)" \
     && deno --version \
-    && node --version
+    && node /opt/bgutil-ytdlp-pot-provider/server/build/generate_once.js --version \
+    && test -f /opt/bgutil-ytdlp-pot-provider/server/src/generate_once.ts \
+    && ffmpeg -version > /dev/null
 
 # 【第三步：複製所有程式碼】
-COPY . .
+COPY main.py .
+COPY cogs/ cogs/
+COPY sounds/ sounds/
+COPY tools/check_startup.py tools/check_startup.py
+RUN python tools/check_startup.py \
+    && python -c "from davey import DaveSession; import nacl.secret; from google.protobuf.message_factory import GetMessageClass" \
+    && ffmpeg -nostdin -v error -i sounds/night.mp3 -t 0.2 -vn -c:a libopus -f null -
 
 # 【第四步：啟動指令】
 CMD ["python", "main.py"]

@@ -44,6 +44,7 @@ bot = commands.Bot(
     intents=intents,
     owner_ids=OWNER_IDS,
     help_command=None,
+    max_messages=100,  # Cogs hold their own panels; no command needs long message history.
 )
 
 

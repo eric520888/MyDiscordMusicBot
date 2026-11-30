@@ -14,6 +14,5 @@ yarl==1.22.0
 yt-dlp[default]==2026.10.29.232701.dev0
 bgutil-ytdlp-pot-provider==2.0.2
 python-dotenv
-google-generativeai
-gspread
-oauth2client
+# Rust+ uses the dynamic protobuf message API; do not rely on Gemini SDK dependencies.
+protobuf>=4.22,<8
