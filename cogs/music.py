@@ -83,10 +83,32 @@ class PlaybackFailure(Enum):
     COOKIE_EXPIRED = auto()
     COOKIE_CONFIG = auto()
     JS_CHALLENGE = auto()
+    NO_AUDIO_FORMAT = auto()
     RATE_LIMIT = auto()
     NETWORK = auto()
     UNAVAILABLE = auto()
     OTHER = auto()
+
+
+_FAILURE_PRIORITY = {
+    PlaybackFailure.OTHER: 0, PlaybackFailure.UNAVAILABLE: 10,
+    PlaybackFailure.NETWORK: 20, PlaybackFailure.NO_AUDIO_FORMAT: 25,
+    PlaybackFailure.JS_CHALLENGE: 30, PlaybackFailure.RATE_LIMIT: 40,
+    PlaybackFailure.MEDIA_FORBIDDEN: 45, PlaybackFailure.AUTH_REQUIRED: 50,
+    PlaybackFailure.COOKIE_EXPIRED: 55, PlaybackFailure.COOKIE_CONFIG: 60,
+}
+
+
+def _failure_rank(failure: PlaybackFailure, used_cookie: bool) -> tuple[int, int]:
+    # An anonymous login prompt says nothing about a subsequent signed-in attempt.
+    explicit_cookie_error = failure in {PlaybackFailure.COOKIE_EXPIRED, PlaybackFailure.COOKIE_CONFIG}
+    return (2 if explicit_cookie_error else int(used_cookie), _FAILURE_PRIORITY[failure])
+
+
+_AUDIO_FAILURE_MESSAGES = {
+    PlaybackFailure.JS_CHALLENGE: "YouTube 播放器驗證失敗，這次未能取得音訊。",
+    PlaybackFailure.NO_AUDIO_FORMAT: "YouTube 這次沒有提供可播放的音訊格式，請稍後重試或換一首歌。",
+}
 
 
 class TrackLookupError(Exception):
@@ -99,11 +121,13 @@ class TrackLookupError(Exception):
         *,
         user_safe: bool = False,
         cookie_rejected: bool = False,
+        cookie_missing: bool = False,
     ) -> None:
         super().__init__(message)
         self.failure = failure
         self.user_safe = user_safe
         self.cookie_rejected = cookie_rejected
+        self.cookie_missing = cookie_missing
 
 
 class CookieConfigurationError(Exception):
@@ -111,7 +135,7 @@ class CookieConfigurationError(Exception):
 
 
 def _auth_required_message(
-    *, cookie_rejected: bool, icon: str, cookie_expired: bool = False
+    *, cookie_rejected: bool, icon: str, cookie_expired: bool = False, cookie_missing: bool = False
 ) -> str:
     if cookie_expired:
         return (
@@ -126,6 +150,8 @@ def _auth_required_message(
             "若同一網址在本機可播放、Railway 卻失敗，請更換出口網路"
             "或設定 `YTDLP_PROXY`；反覆重貼同一份 Cookie 不會解除限制。"
         )
+    if not cookie_missing:
+        return f"{icon} YouTube 要求登入驗證；這次未能確認登入狀態，請稍後再試。"
     return (
         f"{icon} YouTube 要求登入驗證，但目前沒有可用的 Cookie。\n"
         "Railway 請設定 `YTDLP_COOKIES_B64` 後重新部署。"
@@ -511,10 +537,8 @@ def _classify_ytdlp_error(message: str) -> PlaybackFailure:
             "challenge solving failed",
             "n challenge solving failed",
             "signature solving failed",
-            "only images are available",
-            "requested format is not available",
-            "no video formats found",
-            "no formats found",
+            "signature extraction failed",
+            "no supported javascript runtime",
         )
     ):
         return PlaybackFailure.JS_CHALLENGE
@@ -548,6 +572,11 @@ def _classify_ytdlp_error(message: str) -> PlaybackFailure:
         )
     ):
         return PlaybackFailure.NETWORK
+    if any(marker in lowered for marker in (
+        "only images are available", "requested format is not available",
+        "no video formats found", "no formats found",
+    )):
+        return PlaybackFailure.NO_AUDIO_FORMAT
     if any(
         marker in lowered
         for marker in (
@@ -1172,8 +1201,9 @@ class YTDLPipeAudio(discord.AudioSource):
         if self._audio is None:
             return b""
         data = self._audio.read()
-        if data and not data.startswith((b"OpusHead", b"OpusTags")):
+        if data and not self.produced_audio and not data.startswith((b"OpusHead", b"OpusTags")):
             self.produced_audio = True
+            log.info("Audio source produced its first Opus frame")
         if not data:
             inner_error = getattr(self._audio, "_current_error", None)
             if inner_error is not None:
@@ -1722,26 +1752,15 @@ class Music(commands.Cog):
         cookie_rejected = False
         best_error: Exception | None = None
         best_failure = PlaybackFailure.OTHER
-        failure_priority = {
-            PlaybackFailure.OTHER: 0,
-            PlaybackFailure.UNAVAILABLE: 10,
-            PlaybackFailure.NETWORK: 20,
-            PlaybackFailure.JS_CHALLENGE: 30,
-            PlaybackFailure.RATE_LIMIT: 40,
-            PlaybackFailure.MEDIA_FORBIDDEN: 45,
-            PlaybackFailure.AUTH_REQUIRED: 50,
-            PlaybackFailure.COOKIE_EXPIRED: 55,
-            PlaybackFailure.COOKIE_CONFIG: 60,
-        }
+        best_rank = (-1, -1)
 
-        def remember_failure(error: Exception, failure: PlaybackFailure) -> None:
-            nonlocal best_error, best_failure
-            if (
-                best_error is None
-                or failure_priority[failure] > failure_priority[best_failure]
-            ):
+        def remember_failure(error: Exception, failure: PlaybackFailure, *, used_cookie: bool = False) -> None:
+            nonlocal best_error, best_failure, best_rank
+            rank = _failure_rank(failure, used_cookie)
+            if rank > best_rank:
                 best_error = error
                 best_failure = failure
+                best_rank = rank
 
         def schedule_attempt(
             auth: YTDLAuth | None,
@@ -1813,7 +1832,7 @@ class Music(commands.Cog):
                     PlaybackFailure.COOKIE_EXPIRED,
                 } and auth is not None:
                     cookie_rejected = True
-                remember_failure(yt_dlp.utils.DownloadError(diagnostic), failure)
+                remember_failure(yt_dlp.utils.DownloadError(diagnostic), failure, used_cookie=auth is not None)
                 log.info(
                     "YouTube lookup attempt: profile=%s, auth=%s, failure=%s",
                     profile.name,
@@ -1823,6 +1842,7 @@ class Music(commands.Cog):
 
                 if failure in {
                     PlaybackFailure.JS_CHALLENGE,
+                    PlaybackFailure.NO_AUDIO_FORMAT,
                     PlaybackFailure.RATE_LIMIT,
                     PlaybackFailure.NETWORK,
                     PlaybackFailure.UNAVAILABLE,
@@ -1840,6 +1860,7 @@ class Music(commands.Cog):
                         PlaybackFailure.NETWORK,
                         PlaybackFailure.RATE_LIMIT,
                         PlaybackFailure.JS_CHALLENGE,
+                        PlaybackFailure.NO_AUDIO_FORMAT,
                         PlaybackFailure.OTHER,
                     }:
                         schedule_attempt(
@@ -1895,6 +1916,7 @@ class Music(commands.Cog):
                     "YouTube 要求登入驗證，但目前沒有可用的 cookie 來源。",
                     PlaybackFailure.AUTH_REQUIRED,
                     user_safe=True,
+                    cookie_missing=True,
                 ) from best_error
             raise TrackLookupError(
                 str(best_error),
@@ -3123,8 +3145,9 @@ class Music(commands.Cog):
                 playback_attempt_counts: dict[
                     tuple[tuple[str, ...], str | None, tuple[str, ...]], int
                 ] = {}
-                challenge_failure_seen = False
-                cookie_auth_attempted = bool(track.auth_label)
+                best_setup_failure: PlaybackFailure | None = None
+                best_setup_used_cookie = False
+                cookie_known = bool(track.auth_label)
                 direct_stream_refreshes = 0
                 playback_auth_config_error: str | None = None
                 if self._is_youtube_url(track.webpage_url):
@@ -3150,6 +3173,7 @@ class Music(commands.Cog):
                         playback_auth_config_error = str(error)
                 else:
                     playback_auth_fallbacks = []
+                cookie_known = cookie_known or bool(playback_auth_fallbacks)
                 while True:
                     async with player.lock:
                         if (
@@ -3190,6 +3214,14 @@ class Music(commands.Cog):
                         control,
                         start_paused=start_paused,
                     )
+                    used_cookie = bool(attempt.auth_label)
+                    cookie_known = cookie_known or used_cookie
+                    if action.reason is EndReason.ERROR and action.safe_to_retry and action.failure:
+                        if best_setup_failure is None or _failure_rank(action.failure, used_cookie) > _failure_rank(
+                            best_setup_failure, best_setup_used_cookie
+                        ):
+                            best_setup_failure = action.failure
+                            best_setup_used_cookie = used_cookie
 
                     async with player.lock:
                         retry_paused = (
@@ -3290,7 +3322,6 @@ class Music(commands.Cog):
                         and playback_auth_fallbacks
                     ):
                         auth = playback_auth_fallbacks.pop(0)
-                        cookie_auth_attempted = True
                         attempt = replace(
                             attempt,
                             auth_args=(
@@ -3319,6 +3350,7 @@ class Music(commands.Cog):
                         and action.failure
                         in {
                             PlaybackFailure.JS_CHALLENGE,
+                            PlaybackFailure.NO_AUDIO_FORMAT,
                             PlaybackFailure.RATE_LIMIT,
                             PlaybackFailure.MEDIA_FORBIDDEN,
                             PlaybackFailure.NETWORK,
@@ -3326,9 +3358,6 @@ class Music(commands.Cog):
                             PlaybackFailure.OTHER,
                         }
                     ):
-                        if action.failure is PlaybackFailure.JS_CHALLENGE:
-                            challenge_failure_seen = True
-
                         # A network miss is most likely transient, so retry the
                         # same pipeline once before changing YouTube clients.
                         current_count = playback_attempt_counts.get(profile_key, 0)
@@ -3401,18 +3430,11 @@ class Music(commands.Cog):
                     if action.reason is not EndReason.SEEK:
                         if (
                             action.reason is EndReason.ERROR
-                            and challenge_failure_seen
-                            and action.failure
-                            in {
-                                PlaybackFailure.AUTH_REQUIRED,
-                                PlaybackFailure.UNAVAILABLE,
-                                PlaybackFailure.OTHER,
-                            }
+                            and action.safe_to_retry
+                            and best_setup_failure is not None
                         ):
-                            action = replace(
-                                action,
-                                failure=PlaybackFailure.JS_CHALLENGE,
-                            )
+                            action = replace(action, failure=best_setup_failure)
+                            used_cookie = best_setup_used_cookie
                         if (
                             action.reason is EndReason.ERROR
                             and action.failure is PlaybackFailure.AUTH_REQUIRED
@@ -3445,7 +3467,8 @@ class Music(commands.Cog):
                     start_paused = action.keep_paused
                     seeking = True
                     playback_attempt_counts.clear()
-                    challenge_failure_seen = False
+                    best_setup_failure = None
+                    best_setup_used_cookie = False
 
                 async with player.lock:
                     player.current = None
@@ -3503,17 +3526,15 @@ class Music(commands.Cog):
                             "⚠️ 音訊程序未能安全結束，已停止並清空佇列。"
                             "請重新啟動機器人後再點歌。"
                         )
-                    elif action.failure is PlaybackFailure.JS_CHALLENGE:
-                        failure_message = (
-                            "⚠️ YouTube JS challenge 解題失敗，低資源備援也無法取得音訊。"
-                            "請確認主機有足夠記憶體，且 yt-dlp、yt-dlp-ejs 與 Deno 都是最新版。"
-                        )
+                    elif action.failure in _AUDIO_FAILURE_MESSAGES:
+                        failure_message = f"⚠️ {_AUDIO_FAILURE_MESSAGES[action.failure]}"
                     elif action.failure in {
                         PlaybackFailure.AUTH_REQUIRED,
                         PlaybackFailure.COOKIE_EXPIRED,
                     }:
                         failure_message = _auth_required_message(
-                            cookie_rejected=cookie_auth_attempted,
+                            cookie_rejected=used_cookie,
+                            cookie_missing=not cookie_known and playback_auth_config_error is None,
                             cookie_expired=(
                                 action.failure is PlaybackFailure.COOKIE_EXPIRED
                             ),
@@ -3828,6 +3849,7 @@ class Music(commands.Cog):
             }:
                 result_message = _auth_required_message(
                     cookie_rejected=error.cookie_rejected,
+                    cookie_missing=error.cookie_missing,
                     cookie_expired=(
                         error.failure is PlaybackFailure.COOKIE_EXPIRED
                     ),
@@ -3839,11 +3861,8 @@ class Music(commands.Cog):
                     "是完整 Base64，或使用 `YTDLP_COOKIE_FILE` "
                     "指向 Netscape cookies.txt。"
                 )
-            elif error.failure is PlaybackFailure.JS_CHALLENGE:
-                result_message = (
-                    "❌ YouTube JS challenge 解題失敗，低資源備援也無法取得音訊。"
-                    "請確認主機記憶體足夠，並重新安裝 requirements.txt。"
-                )
+            elif error.failure in _AUDIO_FAILURE_MESSAGES:
+                result_message = f"❌ {_AUDIO_FAILURE_MESSAGES[error.failure]}"
             elif error.failure is PlaybackFailure.RATE_LIMIT:
                 result_message = "❌ YouTube 暫時限制請求，請稍後再試。"
             elif error.failure is PlaybackFailure.MEDIA_FORBIDDEN:

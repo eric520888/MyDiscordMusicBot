@@ -1,8 +1,9 @@
+import asyncio
 import io
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import yt_dlp
 from yt_dlp.networking.exceptions import HTTPError
@@ -13,7 +14,7 @@ from cogs.music import _auth_required_message, _stream_transport_from_info
 
 class MusicAuthMessageTests(unittest.TestCase):
     def test_missing_cookie_message_requests_configuration(self) -> None:
-        message = _auth_required_message(cookie_rejected=False, icon="❌")
+        message = _auth_required_message(cookie_rejected=False, cookie_missing=True, icon="❌")
 
         self.assertIn("沒有可用的 Cookie", message)
         self.assertIn("YTDLP_COOKIES_B64", message)
@@ -40,6 +41,11 @@ class MusicAuthMessageTests(unittest.TestCase):
             "HTTP Error 429. You may use --cookies-from-browser."
         )
         self.assertIs(failure, music.PlaybackFailure.RATE_LIMIT)
+
+    def test_unverified_cookie_state_does_not_request_configuration(self) -> None:
+        message = _auth_required_message(cookie_rejected=False, icon="❌")
+        self.assertNotIn("YTDLP_COOKIES_B64", message)
+        self.assertNotIn("沒有可用的 Cookie", message)
 
     def test_expired_cookie_warning_survives_final_format_error(self) -> None:
         failure = music._classify_ytdlp_error(
@@ -165,6 +171,38 @@ class MusicLookupFallbackTests(unittest.TestCase):
         self.assertTrue(raised.exception.cookie_rejected)
         self.assertEqual(len(self.calls), 5)
 
+    def test_authenticated_diagnostic_survives_anonymous_bot_checks(self) -> None:
+        for message, expected in (
+            ("Requested format is not available", "NO_AUDIO_FORMAT"),
+            ("Only images are available for download", "NO_AUDIO_FORMAT"),
+            ("n challenge solving failed. Requested format is not available", "JS_CHALLENGE"),
+            ("HTTP Error 429", "RATE_LIMIT"),
+        ):
+            with self.subTest(expected=expected):
+                self.calls.clear()
+                def attempt(options):
+                    raise yt_dlp.utils.DownloadError(
+                        message if "cookiefile" in options else "Sign in to confirm"
+                    )
+                with patch.object(music.time, "sleep"), self.assertRaises(music.TrackLookupError) as raised:
+                    self.extract(attempt)
+                self.assertTrue(any("cookiefile" in opt for opt in self.calls))
+                self.assertEqual(raised.exception.failure.name, expected)
+                self.assertFalse(raised.exception.cookie_rejected)
+                self.assertIn(message, str(raised.exception))
+
+    def test_missing_vs_configured_but_untried_when_budget_runs_out(self) -> None:
+        def denied(_options):
+            raise yt_dlp.utils.DownloadError("Sign in to confirm")
+        for candidates in ([], [self.auth]):
+            with self.subTest(configured=bool(candidates)), patch.object(
+                music, "_configured_auth_candidates", return_value=candidates
+            ), patch.object(music, "METADATA_RETRY_BUDGET_SECONDS", 0), self.assertRaises(music.TrackLookupError) as raised:
+                self.extract(denied)
+            self.assertIs(raised.exception.failure, music.PlaybackFailure.AUTH_REQUIRED)
+            self.assertEqual(raised.exception.cookie_missing, not candidates)
+            self.assertFalse(raised.exception.cookie_rejected)
+
     def test_proxy_is_used_during_metadata_extraction(self) -> None:
         with patch.dict("os.environ", {"YTDLP_PROXY": "http://proxy.example:3128"}):
             self.extract(lambda options: dict(self.INFO))
@@ -189,6 +227,34 @@ class MusicLookupFallbackTests(unittest.TestCase):
 
         self.assertEqual(track.title, self.INFO["title"])
         self.validator.assert_called_once()
+
+
+class PlaybackDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_authenticated_format_failure_is_not_replaced_by_anonymous_login(self):
+        bot = Mock()
+        bot.get_guild.side_effect = [Mock(), None]
+        cog = music.Music(bot)
+        self.addCleanup(cog._lookup_pool.shutdown)
+        player = cog.players[1] = music.GuildPlayer()
+        player.queue.append(music.Track(
+            "test", MusicLookupFallbackTests.URL, 10, 2, 3,
+            auth_label="test cookies", auth_cookiefile="unused.txt",
+        ))
+        player.wake.set()
+        play = AsyncMock(side_effect=[
+            music.PlaybackControl(music.EndReason.ERROR, failure=reason, safe_to_retry=True)
+            for reason in (music.PlaybackFailure.NO_AUDIO_FORMAT, music.PlaybackFailure.AUTH_REQUIRED)
+        ])
+        notify = AsyncMock(side_effect=lambda *_: player.wake.set())
+        with patch.object(music, "_configured_auth_candidates", return_value=[]), patch.object(
+            cog, "_play_track", play
+        ), patch.object(cog, "_notify", notify), patch.object(cog, "_arm_idle_locked"):
+            await asyncio.wait_for(cog._player_worker(1), timeout=1)
+        self.assertEqual(play.await_count, 2)
+        notify.assert_awaited_once()
+        message = notify.await_args.args[1]
+        self.assertIn("音訊格式", message)
+        self.assertNotIn("Cookie", message)
 
 
 class AudioStreamValidationTests(unittest.TestCase):
