@@ -11,7 +11,8 @@ propcache==0.4.1
 pycparser==2.23
 typing_extensions==4.15.0
 yarl==1.22.0
-yt-dlp[default]==2026.10.29.232701.dev0
+# The default extra pins the matching EJS (0.9.0 for this release).
+yt-dlp[default]==2026.12.6
 bgutil-ytdlp-pot-provider==2.0.2
 python-dotenv
 # Rust+ uses the dynamic protobuf message API; do not rely on Gemini SDK dependencies.
